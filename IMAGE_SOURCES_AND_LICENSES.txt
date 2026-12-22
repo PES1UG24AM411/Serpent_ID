@@ -1,0 +1,22 @@
+IMAGE SOURCE AND LICENSE NOTES
+
+Primary image source:
+iNaturalist public API: https://www.inaturalist.org/pages/developers
+API documentation: https://www.inaturalist.org/api
+
+The downloader filters photo licenses to CC0, CC-BY, CC-BY-SA and CC-BY-NC.
+The per-photo attribution, license, observation page and local path are recorded in
+Snake_Images/image_attribution_manifest.csv.
+
+License reminders:
+- CC0: public-domain dedication / no copyright restrictions from the contributor.
+- CC-BY: attribution required.
+- CC-BY-SA: attribution and share-alike terms apply.
+- CC-BY-NC: non-commercial use only.
+Do not remove attribution. Check the individual license before redistributing or
+using any image in a commercial context. Image license can differ from observation
+data license.
+
+Taxonomic caveat:
+A species name returned by an API is not proof that every attached image is correctly
+identified. Keep provenance and have a snake expert review labels before model training.
