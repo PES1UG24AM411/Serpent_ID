@@ -1,5 +1,6 @@
 """Multi-criteria hospital referral recommendation engine (Streamlit-independent)."""
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Union
@@ -629,13 +630,30 @@ def recommend_hospitals(
     weights: Optional[ScoringWeights] = None,
     now: Optional[datetime] = None,
     max_results: Optional[int] = None,
+    trusted_hospital_ids: Optional[set[str]] = None,
 ) -> ReferralRecommendationResult:
     """Rank hospitals using driving distance/ETA, emergency care, ICU, ASV, and freshness."""
     current = _now_utc(now)
     w = weights or ScoringWeights()
     origin_coords = _extract_origin(origin)
 
-    normalized = [_normalize_detail(item) for item in hospital_details]
+    normalized = []
+    for item in hospital_details:
+        detail = _normalize_detail(item)
+        hosp = detail["hospital"]
+        hid = str(hosp.get("hospital_id") or "")
+        if trusted_hospital_ids is None:
+            continue
+        if hid not in trusted_hospital_ids:
+            continue
+        try:
+            lat, lon = validate_coordinates(hosp.get("latitude"), hosp.get("longitude"))
+        except (TypeError, ValueError, ValidationError):
+            continue
+        if lat is None or lon is None:
+            continue
+        normalized.append(detail)
+
     if not normalized:
         return ReferralRecommendationResult(
             confirmation_status="none_available",
@@ -800,6 +818,15 @@ def recommend_hospitals(
     )
 
 
+def _radius_bounding_box(lat: float, lon: float, radius_km: float) -> tuple[float, float, float, float]:
+    """Return a conservative WGS-84 bounding box enclosing the given radius in km."""
+    lat_delta = (radius_km / 110.574) + 1e-4
+    max_abs_lat = min(89.9, abs(lat) + lat_delta)
+    lon_scale = max(0.1, math.cos(math.radians(max_abs_lat)))
+    lon_delta = (radius_km / (111.320 * lon_scale)) + 1e-4
+    return (lat - lat_delta, lat + lat_delta, lon - lon_delta, lon + lon_delta)
+
+
 def recommend_from_repository(
     repo: HospitalReferralRepository,
     origin: Union[LocationResult, tuple[Any, Any], list[Any], dict[str, Any], None],
@@ -817,22 +844,67 @@ def recommend_from_repository(
 ) -> ReferralRecommendationResult:
     """Load hospitals from SQLite repository and rank them for snakebite emergency referral."""
     origin_coords = _extract_origin(origin)
-    hospitals = repo.list_hospitals(state=state, district=district, active_only=True, max_age_hours=max_age_hours, now=now)
-
-    selected_details: list[dict[str, Any]] = []
-    for hosp in hospitals:
-        if radius_km is not None and origin_coords is not None:
-            lat, lon = hosp.get("latitude"), hosp.get("longitude")
-            if lat is not None and lon is not None:
-                try:
-                    dlat, dlon = validate_coordinates(lat, lon)
-                except (TypeError, ValueError, ValidationError):
-                    continue
-                if haversine_km(origin_coords[0], origin_coords[1], dlat, dlon) > radius_km:
-                    continue
-        selected_details.append(
-            repo.get_hospital_detail(hosp["hospital_id"], max_age_hours=max_age_hours, now=now)
+    bbox_kwargs: dict[str, float] = {}
+    if radius_km is not None and origin_coords is not None:
+        if radius_km < 0:
+            return recommend_hospitals(
+                origin,
+                [],
+                conn=repo.conn,
+                fetch_routes=False,
+                include_geometry=include_geometry,
+                session=session,
+                max_age_hours=max_age_hours,
+                weights=weights,
+                now=now,
+                max_results=max_results,
+            )
+        min_lat, max_lat, min_lon, max_lon = _radius_bounding_box(
+            origin_coords[0], origin_coords[1], float(radius_km)
         )
+        bbox_kwargs = {
+            "min_lat": min_lat,
+            "max_lat": max_lat,
+            "min_lon": min_lon,
+            "max_lon": max_lon,
+        }
+
+    hospitals = repo.list_hospitals(
+        state=state,
+        district=district,
+        active_only=True,
+        max_age_hours=max_age_hours,
+        now=now,
+        **bbox_kwargs,
+    )
+
+    candidate_hospitals: list[dict[str, Any]] = []
+    trusted_hospital_ids: set[str] = set()
+    for hosp in hospitals:
+        lat, lon = hosp.get("latitude"), hosp.get("longitude")
+        try:
+            dlat, dlon = validate_coordinates(lat, lon)
+        except (TypeError, ValueError, ValidationError):
+            continue
+        if dlat is None or dlon is None:
+            continue
+        if not repo.is_trusted_canonical_hospital(str(hosp.get("hospital_id") or "")):
+            continue
+        trusted_hospital_ids.add(str(hosp.get("hospital_id") or ""))
+        if radius_km is not None and origin_coords is not None:
+            if haversine_km(origin_coords[0], origin_coords[1], dlat, dlon) > radius_km:
+                continue
+        candidate_hospitals.append(hosp)
+
+    candidate_ids = [h["hospital_id"] for h in candidate_hospitals]
+    hospitals_by_id = {h["hospital_id"]: h for h in candidate_hospitals}
+    details_map = repo.get_hospital_details_batch(
+        candidate_ids,
+        hospitals_by_id=hospitals_by_id,
+        max_age_hours=max_age_hours,
+        now=now,
+    )
+    selected_details = [details_map[hid] for hid in candidate_ids if hid in details_map]
 
     return recommend_hospitals(
         origin,
@@ -845,4 +917,5 @@ def recommend_from_repository(
         weights=weights,
         now=now,
         max_results=max_results,
+        trusted_hospital_ids=trusted_hospital_ids,
     )

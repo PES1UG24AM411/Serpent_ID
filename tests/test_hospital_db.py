@@ -36,12 +36,12 @@ class TestDatabaseInitAndMigrations(unittest.TestCase):
                 self.assertEqual(journal.lower(), "wal")
                 fk = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
                 self.assertEqual(fk, 1)
-                self.assertEqual(get_schema_version(conn), 2)
+                self.assertEqual(get_schema_version(conn), 4)
 
                 # Re-running migrations is a safe no-op
                 newly_applied = run_migrations(conn)
                 self.assertEqual(newly_applied, [])
-                self.assertEqual(get_schema_version(conn), 2)
+                self.assertEqual(get_schema_version(conn), 4)
             finally:
                 conn.close()
 
@@ -49,29 +49,155 @@ class TestDatabaseInitAndMigrations(unittest.TestCase):
         conn = connect_db(":memory:")
         try:
             self.assertEqual(get_schema_version(conn), 0)
-            self.assertEqual(run_migrations(conn), [1, 2])
-            self.assertEqual(get_schema_version(conn), 2)
+            self.assertEqual(run_migrations(conn), [1, 2, 3, 4])
+            self.assertEqual(get_schema_version(conn), 4)
 
-            def mig_003(c):
+            def mig_005(c):
                 c.execute("CREATE TABLE custom_meta (k TEXT PRIMARY KEY, v TEXT)")
 
             from hospital_referral.db import MIGRATIONS
 
-            extended = list(MIGRATIONS) + [(3, "add_custom_meta", mig_003)]
-            self.assertEqual(run_migrations(conn, migrations=extended), [3])
-            self.assertEqual(get_schema_version(conn), 3)
+            extended = list(MIGRATIONS) + [(5, "add_custom_meta", mig_005)]
+            self.assertEqual(run_migrations(conn, migrations=extended), [5])
+            self.assertEqual(get_schema_version(conn), 5)
             # Second run does not re-apply
             self.assertEqual(run_migrations(conn, migrations=extended), [])
         finally:
             conn.close()
 
 
+class TestHospitalIdentityArchitecture(unittest.TestCase):
+    def setUp(self):
+        self.conn = init_db(":memory:")
+        self.repo = HospitalReferralRepository(self.conn)
+        self.admin = {"identity": "identity-admin", "role": "admin"}
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _hospital(self, name, lat=None, lon=None, pin="560001"):
+        source = self.repo.create_data_source(
+            f"Source {name}", source_type="government", reliability_level="official",
+            admin_actor=self.admin,
+        )
+        return self.repo.create_hospital(
+            name, "Karnataka", district="Bengaluru Urban", pincode=pin,
+            latitude=lat, longitude=lon, source_id=source["source_id"],
+            external_id=f"osm:node/{abs(hash(name)) % 100000}",
+            admin_actor=self.admin,
+        )
+
+    def test_identity_alias_name_candidate_and_pending_status(self):
+        h = self._hospital("Identity Hospital", 12.9716, 77.5946)
+        identity = self.repo.create_hospital_identity(
+            h["hospital_id"], identity_status="PENDING", admin_actor=self.admin,
+        )
+        self.assertEqual(identity["identity_status"], "PENDING")
+
+        alias = self.repo.add_hospital_alias(
+            identity["canonical_hospital_id"], h["source_id"], "osm:node/101",
+            alias_status="PENDING", admin_actor=self.admin,
+        )
+        self.assertEqual(alias["alias_status"], "PENDING")
+
+        alternate = self.repo.add_hospital_alternate_name(
+            identity["canonical_hospital_id"], "Legacy Identity Hospital",
+            name_type="LEGACY", status="PENDING", admin_actor=self.admin,
+        )
+        self.assertEqual(alternate["status"], "PENDING")
+
+        with self.assertRaises(ValidationError):
+            self.repo.add_hospital_duplicate_candidate(
+                h["hospital_id"], h["hospital_id"], admin_actor=self.admin,
+            )
+
+    def test_duplicate_candidate_is_pending_and_approval_never_merges(self):
+        h1 = self._hospital("Hospital Alpha", 12.9716, 77.5946, "560001")
+        h2 = self._hospital("Hospital Alpha Branch", 12.9810, 77.6040, "560002")
+        candidate = self.repo.add_hospital_duplicate_candidate(
+            h1["hospital_id"], h2["hospital_id"],
+            reason="Same normalized name candidate", evidence="Review required",
+            admin_actor=self.admin,
+        )
+        self.assertEqual(candidate["candidate_status"], "PENDING")
+        updated = self.repo.decide_hospital_duplicate_candidate(
+            candidate["candidate_id"], "APPROVED", evidence="Explicit human approval",
+            admin_actor=self.admin,
+        )
+        self.assertEqual(updated["candidate_status"], "APPROVED")
+        self.assertIsNotNone(self.repo.get_hospital(h1["hospital_id"]))
+        self.assertIsNotNone(self.repo.get_hospital(h2["hospital_id"]))
+        self.assertEqual(len(self.repo.list_hospital_duplicate_candidates("APPROVED")), 1)
+
+    def test_no_point_identity_requires_human_approval_and_no_coordinates(self):
+        h = self._hospital("Coordinate-less Hospital", None, None)
+        identity = self.repo.create_hospital_identity(h["hospital_id"], admin_actor=self.admin)
+        approved = self.repo.decide_hospital_identity(
+            identity["canonical_hospital_id"], "APPROVED",
+            coordinate_status="NO_POINT_APPROVED", evidence="Human-approved no-point identity",
+            admin_actor=self.admin,
+        )
+        self.assertEqual(approved["identity_status"], "APPROVED")
+        self.assertEqual(approved["coordinate_status"], "NO_POINT_APPROVED")
+
+    def test_alias_duplicate_rolls_back_without_partial_identity_state(self):
+        h1 = self._hospital("Alias Hospital One", 12.9716, 77.5946)
+        h2 = self._hospital("Alias Hospital Two", 12.9810, 77.6040)
+        i1 = self.repo.create_hospital_identity(h1["hospital_id"], admin_actor=self.admin)
+        i2 = self.repo.create_hospital_identity(h2["hospital_id"], admin_actor=self.admin)
+        identity_count_before = self.conn.execute("SELECT COUNT(*) FROM hospital_identity_records").fetchone()[0]
+        alias_count_before = self.conn.execute("SELECT COUNT(*) FROM hospital_aliases").fetchone()[0]
+        self.repo.add_hospital_alias(i1["canonical_hospital_id"], h1["source_id"], "osm:node/500", admin_actor=self.admin)
+        alias_count_before_duplicate = self.conn.execute("SELECT COUNT(*) FROM hospital_aliases").fetchone()[0]
+        history_count_before_duplicate = self.conn.execute("SELECT COUNT(*) FROM update_history").fetchone()[0]
+        with self.assertRaises(DuplicateRecordError):
+            self.repo.add_hospital_alias(i2["canonical_hospital_id"], h1["source_id"], "osm:node/500", admin_actor=self.admin)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM hospital_identity_records").fetchone()[0], identity_count_before)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM hospital_aliases").fetchone()[0], alias_count_before_duplicate)
+        self.assertEqual(alias_count_before_duplicate, alias_count_before + 1)
+        self.assertEqual(len(self.repo.list_hospital_aliases()), 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM update_history").fetchone()[0],
+            history_count_before_duplicate,
+        )
+
+
 class TestValidationAndIdentifiers(unittest.TestCase):
     def test_indian_state_and_ut_normalization(self):
         self.assertEqual(normalize_state("KA"), ("Karnataka", "karnataka", "KA"))
         self.assertEqual(normalize_state("Orissa"), ("Odisha", "odisha", "OD"))
+        self.assertEqual(normalize_state("Orīssa"), ("Odisha", "odisha", "OD"))
         self.assertEqual(normalize_state("NCT of Delhi"), ("Delhi", "delhi", "DL"))
         self.assertEqual(normalize_state("puducherry"), ("Puducherry", "puducherry", "PY"))
+        diacritic_cases = [
+            ("Arunāchal Pradesh", ("Arunachal Pradesh", "arunachal_pradesh", "AR")),
+            ("Bihār", ("Bihar", "bihar", "BR")),
+            ("Chandīgarh", ("Chandigarh", "chandigarh", "CH")),
+            ("Chhattīsgarh", ("Chhattisgarh", "chhattisgarh", "CG")),
+            (
+                "Dādra and Nagar Haveli and Damān and Diu",
+                (
+                    "Dadra and Nagar Haveli and Daman and Diu",
+                    "dadra_and_nagar_haveli_and_daman_and_diu",
+                    "DN",
+                ),
+            ),
+            ("Gujarāt", ("Gujarat", "gujarat", "GJ")),
+            ("Haryāna", ("Haryana", "haryana", "HR")),
+            ("Himāchal Pradesh", ("Himachal Pradesh", "himachal_pradesh", "HP")),
+            ("Jhārkhand", ("Jharkhand", "jharkhand", "JH")),
+            ("Karnātaka", ("Karnataka", "karnataka", "KA")),
+            ("Mahārāshtra", ("Maharashtra", "maharashtra", "MH")),
+            ("Meghālaya", ("Meghalaya", "meghalaya", "ML")),
+            ("Nāgāland", ("Nagaland", "nagaland", "NL")),
+            ("Rājasthān", ("Rajasthan", "rajasthan", "RJ")),
+            ("Tamil Nādu", ("Tamil Nadu", "tamil_nadu", "TN")),
+            ("Telangāna", ("Telangana", "telangana", "TS")),
+            ("Uttarākhand", ("Uttarakhand", "uttarakhand", "UK")),
+        ]
+        for raw, expected in diacritic_cases:
+            with self.subTest(state=raw):
+                self.assertEqual(normalize_state(raw), expected)
         with self.assertRaises(ValidationError):
             normalize_state("Narnia")
 
@@ -189,6 +315,28 @@ class TestHospitalReferralAdminAuthorisation(unittest.TestCase):
 
         history = self.repo.list_update_history(hospital_id=hospital["hospital_id"])
         self.assertTrue(any(row["changed_by"] == "district-admin" for row in history))
+
+    def test_app_admin_emergency_icu_tab_passes_admin_actor(self):
+        import ast
+
+        app_path = Path(__file__).resolve().parent.parent / "app.py"
+        tree = ast.parse(app_path.read_text(encoding="utf-8"), filename=str(app_path))
+        calls_by_name = {"upsert_emergency_service": [], "upsert_facility": []}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in calls_by_name
+            ):
+                kw = {k.arg: k.value for k in node.keywords}
+                calls_by_name[node.func.attr].append(kw)
+
+        for method_name, calls in calls_by_name.items():
+            self.assertTrue(calls, f"Expected at least one call to {method_name} in app.py")
+            for kw in calls:
+                self.assertIn("admin_actor", kw, f"{method_name} call in app.py must pass admin_actor")
+                self.assertIsInstance(kw["admin_actor"], ast.Name)
+                self.assertEqual(kw["admin_actor"].id, "admin_actor")
 
 
 class TestHospitalReferralRepository(unittest.TestCase):
@@ -462,10 +610,76 @@ class TestHospitalReferralRepository(unittest.TestCase):
                 hid, "polyvalent", manufacturer="Verified Pharma", batch_number="BATCH-99", admin_actor=self.admin_actor
             )
 
-        # Hospital filter reflects ASV stock presence (out_of_stock excluded, demo in_stock present)
-        self.assertEqual(len(self.repo.list_hospitals(has_asv_stock=True)), 1)
-        self.repo.delete_asv_stock(syn["stock_id"], admin_actor=self.admin_actor)
+        # Hospital filter excludes synthetic/simulated ASV stock by default
         self.assertEqual(len(self.repo.list_hospitals(has_asv_stock=True)), 0)
+        self.assertEqual(
+            len(self.repo.list_hospitals(has_asv_stock=True, include_synthetic_asv=True)), 1
+        )
+        self.repo.delete_asv_stock(syn["stock_id"], admin_actor=self.admin_actor)
+        self.assertEqual(
+            len(self.repo.list_hospitals(has_asv_stock=True, include_synthetic_asv=True)), 0
+        )
+
+    def test_list_hospitals_has_asv_stock_excludes_synthetic_and_keeps_real(self):
+        h_syn_only = self._create_sample_hospital(
+            name="Synthetic Only Hospital", state="Karnātaka", pincode="560011"
+        )
+        h_demo_labeled = self._create_sample_hospital(
+            name="Demo Labelled Hospital", state="Mahārāshtra", district="Pune", pincode="411001"
+        )
+        h_real_in = self._create_sample_hospital(
+            name="Real In Stock Hospital", state="Tamil Nādu", district="Chennai", pincode="600001"
+        )
+        h_real_low = self._create_sample_hospital(
+            name="Real Low Stock Hospital", state="Gujarāt", district="Ahmedabad", pincode="380001"
+        )
+        h_real_out = self._create_sample_hospital(
+            name="Real Out Of Stock Hospital", state="Bihār", district="Patna", pincode="800001"
+        )
+
+        self.repo.add_asv_stock(
+            h_syn_only["hospital_id"], "polyvalent", batch_number="SYN-1",
+            quantity_vials=25, is_synthetic=True, verification_status="simulated",
+            source_id=self.demo_source["source_id"], admin_actor=self.admin_actor,
+        )
+        self.repo.add_asv_stock(
+            h_demo_labeled["hospital_id"], "polyvalent", batch_number="DEMO-LBL-1",
+            quantity_vials=20, is_synthetic=False, verification_status="unavailable",
+            data_label=DEMONSTRATION_DATA_LABEL,
+            source_id=self.demo_source["source_id"], admin_actor=self.admin_actor,
+        )
+        self.repo.add_asv_stock(
+            h_real_in["hospital_id"], "polyvalent", batch_number="REAL-IN-1",
+            quantity_vials=20, min_threshold_vials=5, verification_status="verified",
+            source_id=self.official_source["source_id"], admin_actor=self.admin_actor,
+        )
+        self.repo.add_asv_stock(
+            h_real_low["hospital_id"], "polyvalent", batch_number="REAL-LOW-1",
+            quantity_vials=3, min_threshold_vials=5, verification_status="verified",
+            source_id=self.official_source["source_id"], admin_actor=self.admin_actor,
+        )
+        self.repo.add_asv_stock(
+            h_real_out["hospital_id"], "polyvalent", batch_number="REAL-OUT-1",
+            quantity_vials=0, min_threshold_vials=5, verification_status="verified",
+            source_id=self.official_source["source_id"], admin_actor=self.admin_actor,
+        )
+
+        default_ids = {h["hospital_id"] for h in self.repo.list_hospitals(has_asv_stock=True)}
+        self.assertEqual(default_ids, {h_real_in["hospital_id"], h_real_low["hospital_id"]})
+
+        with_demo_ids = {
+            h["hospital_id"]
+            for h in self.repo.list_hospitals(has_asv_stock=True, include_synthetic_asv=True)
+        }
+        self.assertEqual(
+            with_demo_ids,
+            {
+                h_real_in["hospital_id"],
+                h_real_low["hospital_id"],
+                h_syn_only["hospital_id"],
+                h_demo_labeled["hospital_id"],
+            },
+        )
 
     def test_hospital_detail_cascade_delete_and_audit_history(self):
         h = self._create_sample_hospital()
@@ -497,6 +711,172 @@ class TestHospitalReferralRepository(unittest.TestCase):
         self.assertIn("create", actions)
         self.assertIn("delete", actions)
         self.assertTrue(any(row["entity_type"] == "hospital" and row["action"] == "delete" for row in history))
+
+    def test_bounding_box_filtering_boundaries_and_index_plan(self):
+        h_inside = self._create_sample_hospital(
+            name="Inside Hospital", latitude=12.95, longitude=77.55, pincode="560010"
+        )
+        h_edge = self._create_sample_hospital(
+            name="Boundary Hospital", latitude=13.00, longitude=77.60, pincode="560011"
+        )
+        self._create_sample_hospital(
+            name="Outside Hospital", latitude=13.01, longitude=77.60, pincode="560012"
+        )
+        self._create_sample_hospital(
+            name="Null Coords Hospital", latitude=None, longitude=None, pincode="560013"
+        )
+
+        # Inclusive boundary coordinates match; outside and NULL are excluded
+        hits = self.repo.list_hospitals(
+            min_lat=12.90, max_lat=13.00, min_lon=77.50, max_lon=77.60
+        )
+        hit_ids = {h["hospital_id"] for h in hits}
+        self.assertEqual(hit_ids, {h_inside["hospital_id"], h_edge["hospital_id"]})
+        self.assertEqual(
+            self.repo.count_hospitals(
+                min_lat=12.90, max_lat=13.00, min_lon=77.50, max_lon=77.60
+            ),
+            2,
+        )
+
+        # Invalid bounding-box inputs raise ValidationError
+        with self.assertRaises(ValidationError):
+            self.repo.list_hospitals(min_lat=14.0, max_lat=12.0)
+        with self.assertRaises(ValidationError):
+            self.repo.list_hospitals(min_lon=78.0, max_lon=77.0)
+        with self.assertRaises(ValidationError):
+            self.repo.list_hospitals(min_lat=float("nan"))
+
+        # Synthetic ASV filter still composes with bounding box
+        self.repo.add_asv_stock(
+            h_inside["hospital_id"], "polyvalent", quantity_vials=10,
+            is_synthetic=True, verification_status="simulated",
+            source_id=self.demo_source["source_id"], admin_actor=self.admin_actor,
+        )
+        self.assertEqual(
+            self.repo.list_hospitals(
+                min_lat=12.90, max_lat=13.00, min_lon=77.50, max_lon=77.60,
+                has_asv_stock=True,
+            ),
+            [],
+        )
+        self.assertEqual(
+            [
+                h["hospital_id"]
+                for h in self.repo.list_hospitals(
+                    min_lat=12.90, max_lat=13.00, min_lon=77.50, max_lon=77.60,
+                    has_asv_stock=True, include_synthetic_asv=True,
+                )
+            ],
+            [h_inside["hospital_id"]],
+        )
+
+        # Composite index is selected by SQLite query planner
+        plan = " ".join(
+            str(r[3])
+            for r in self.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT h.* FROM hospitals h "
+                "WHERE h.is_active = 1 AND h.latitude BETWEEN 12.9 AND 13.0 "
+                "AND h.longitude BETWEEN 77.5 AND 77.6"
+            ).fetchall()
+        )
+        self.assertIn("idx_hospitals_active_coords", plan)
+
+    def test_pagination_limit_offset_and_count(self):
+        created_ids = []
+        for idx in range(7):
+            h = self._create_sample_hospital(
+                name=f"Paged Hospital {idx:02d}",
+                pincode=f"56010{idx}",
+                verification_status="verified" if idx % 2 == 0 else "unavailable",
+            )
+            created_ids.append(h["hospital_id"])
+
+        self.assertEqual(self.repo.count_hospitals(), 7)
+        self.assertEqual(self.repo.count_hospitals(verification_status="verified"), 4)
+
+        page1 = self.repo.list_hospitals(limit=3, offset=0)
+        page2 = self.repo.list_hospitals(limit=3, offset=3)
+        page3 = self.repo.list_hospitals(limit=3, offset=6)
+        self.assertEqual([len(page1), len(page2), len(page3)], [3, 3, 1])
+        combined = [h["hospital_id"] for h in page1 + page2 + page3]
+        self.assertEqual(set(combined), set(created_ids))
+
+        # Offset works accurately alongside effective_status filtering
+        v_page1 = self.repo.list_hospitals(verification_status="verified", limit=2, offset=0)
+        v_page2 = self.repo.list_hospitals(verification_status="verified", limit=2, offset=2)
+        self.assertEqual(len(v_page1), 2)
+        self.assertEqual(len(v_page2), 2)
+        self.assertFalse({h["hospital_id"] for h in v_page1} & {h["hospital_id"] for h in v_page2})
+
+        # Invalid limit / offset rejected
+        with self.assertRaises(ValidationError):
+            self.repo.list_hospitals(limit=-1)
+        with self.assertRaises(ValidationError):
+            self.repo.list_hospitals(offset=-1)
+        with self.assertRaises(ValidationError):
+            self.repo.list_hospitals(limit=True)
+
+    def test_batch_hospital_details_matches_single_and_avoids_n_plus_one(self):
+        hospitals = []
+        for idx in range(5):
+            h = self._create_sample_hospital(
+                name=f"Batch Hospital {idx}", pincode=f"56020{idx}"
+            )
+            hid = h["hospital_id"]
+            self.repo.add_contact(hid, "emergency", f"080000000{idx}", admin_actor=self.admin_actor)
+            self.repo.upsert_emergency_service(
+                hid, "emergency_department", "Emergency Department",
+                is_available=True, admin_actor=self.admin_actor,
+            )
+            self.repo.upsert_facility(hid, has_icu=(idx % 2 == 0), admin_actor=self.admin_actor)
+            self.repo.add_asv_stock(
+                hid, "polyvalent", batch_number=f"B-{idx}", quantity_vials=idx,
+                is_synthetic=True, verification_status="simulated",
+                source_id=self.demo_source["source_id"], admin_actor=self.admin_actor,
+            )
+            hospitals.append(h)
+
+        ids = [h["hospital_id"] for h in hospitals]
+        hospitals_by_id = {h["hospital_id"]: h for h in hospitals}
+        self.assertEqual(self.repo.get_hospital_details_batch([]), {})
+
+        # Verify query count stays constant (4 child SELECTs when hospitals are supplied)
+        queries = []
+        self.conn.set_trace_callback(queries.append)
+        try:
+            batch = self.repo.get_hospital_details_batch(
+                ids + [ids[0]],
+                hospitals_by_id=hospitals_by_id,
+            )
+        finally:
+            self.conn.set_trace_callback(None)
+
+        self.assertEqual(len(queries), 4)
+        self.assertEqual(set(batch.keys()), set(ids))
+        for hid in ids:
+            self.assertEqual(batch[hid], self.repo.get_hospital_detail(hid))
+
+        # Missing IDs are skipped safely (1 lookup for unknown ID + 4 child SELECTs = 5)
+        missing_queries = []
+        self.conn.set_trace_callback(missing_queries.append)
+        try:
+            batch_with_missing = self.repo.get_hospital_details_batch(
+                ids + ["DOES-NOT-EXIST"],
+                hospitals_by_id=hospitals_by_id,
+            )
+        finally:
+            self.conn.set_trace_callback(None)
+        self.assertEqual(len(missing_queries), 5)
+        self.assertEqual(set(batch_with_missing.keys()), set(ids))
+
+        # Multi-chunk batching preserves complete results
+        chunked = self.repo.get_hospital_details_batch(ids, chunk_size=2)
+        self.assertEqual(set(chunked.keys()), set(ids))
+        for hid in ids:
+            self.assertEqual(chunked[hid]["hospital"]["hospital_id"], hid)
+            self.assertEqual(len(chunked[hid]["contacts"]), 1)
+            self.assertEqual(len(chunked[hid]["asv_stock"]), 1)
 
 
 if __name__ == "__main__":

@@ -314,8 +314,12 @@ class TestDiscoveryPersistenceAndDedup(unittest.TestCase):
         self.assertIn("state/UT unavailable", warnings[0])
 
     def test_does_not_overwrite_verified_curated_hospital(self):
+        admin_actor = {"identity": "test-admin", "role": "admin"}
         official = self.repo.create_data_source(
-            "Official Dept", source_type="government", reliability_level="official"
+            "Official Dept",
+            source_type="government",
+            reliability_level="official",
+            admin_actor=admin_actor,
         )
         curated = self.repo.create_hospital(
             "Verified General Hospital",
@@ -325,6 +329,7 @@ class TestDiscoveryPersistenceAndDedup(unittest.TestCase):
             address_line="Verified Official Address",
             verification_status="verified",
             source_id=official["source_id"],
+            admin_actor=admin_actor,
         )
         raw = [
             {

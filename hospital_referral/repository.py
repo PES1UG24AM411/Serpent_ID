@@ -1,6 +1,7 @@
 """Repository CRUD layer for the SerpentID Hospital Referral System."""
 
 import json
+import math
 import sqlite3
 from datetime import datetime
 from typing import Any, Optional
@@ -26,6 +27,7 @@ from .models import (
     compute_effective_status,
     generate_hospital_id,
     normalize_contact_value,
+    normalize_hospital_name_key,
     normalize_pincode,
     normalize_state,
     parse_iso_timestamp,
@@ -315,6 +317,7 @@ class HospitalReferralRepository:
         state: str,
         *,
         hospital_id: Optional[str] = None,
+        name_latin: str = "",
         facility_type: str = FacilityType.OTHER.value,
         ownership: str = OwnershipType.UNKNOWN.value,
         address_line: str = "",
@@ -338,7 +341,8 @@ class HospitalReferralRepository:
             admin_actor, _system_authorized=_system_authorized, changed_by=changed_by
         )
         clean_name = str(name or "").strip()
-        name_norm = norm_name(clean_name)
+        clean_latin = str(name_latin or "").strip()
+        name_norm, _ = normalize_hospital_name_key(clean_name, clean_latin)
         if not name_norm:
             raise ValidationError("Hospital name is required.")
 
@@ -362,7 +366,13 @@ class HospitalReferralRepository:
         hid = (
             str(hospital_id).strip()
             if hospital_id is not None and str(hospital_id).strip()
-            else generate_hospital_id(state_display, clean_name, clean_district, clean_pin)
+            else generate_hospital_id(
+                state_display,
+                clean_name,
+                clean_district,
+                clean_pin,
+                name_latin=clean_latin,
+            )
         )
         now_ts = utc_now_iso()
 
@@ -416,6 +426,418 @@ class HospitalReferralRepository:
         record = self._ensure_hospital_exists(hospital_id)
         return _enrich_status(record, max_age_hours=max_age_hours, now=now)
 
+    def create_hospital_identity(
+        self,
+        primary_hospital_id: str,
+        *,
+        canonical_hospital_id: Optional[str] = None,
+        identity_status: str = "PENDING",
+        coordinate_status: str = "UNKNOWN",
+        identity_evidence: str = "",
+        notes: str = "",
+        changed_by: str = "system",
+        admin_actor: Optional[dict[str, Any]] = None,
+        _system_authorized: bool = False,
+    ) -> dict[str, Any]:
+        """Create a canonical identity record without changing hospital operational records."""
+        actor = self._resolve_mutation_actor(admin_actor, _system_authorized=_system_authorized, changed_by=changed_by)
+        hospital = self._ensure_hospital_exists(primary_hospital_id)
+        status = str(identity_status or "PENDING").strip().upper()
+        coord_status = str(coordinate_status or "UNKNOWN").strip().upper()
+        if status not in {"PENDING", "APPROVED", "REJECTED"}:
+            raise ValidationError("identity_status must be PENDING, APPROVED, or REJECTED.")
+        if coord_status not in {"VALID", "NO_POINT_APPROVED", "UNKNOWN"}:
+            raise ValidationError("coordinate_status must be VALID, NO_POINT_APPROVED, or UNKNOWN.")
+        cid = str(canonical_hospital_id or "").strip()
+        if not cid:
+            cid = f"CH-{primary_hospital_id}"
+        now = utc_now_iso()
+        with transaction(self.conn):
+            try:
+                self.conn.execute(
+                    """INSERT INTO hospital_identity_records (
+                        canonical_hospital_id, primary_hospital_id, identity_status,
+                        coordinate_status, identity_evidence, decided_by, decided_at,
+                        created_at, updated_at, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        cid, primary_hospital_id, status, coord_status,
+                        str(identity_evidence or "").strip(),
+                        actor if status != "PENDING" else "",
+                        now if status != "PENDING" else None,
+                        now, now, str(notes or "").strip(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                _handle_integrity_error(exc, "create_hospital_identity")
+            row = self.conn.execute(
+                "SELECT * FROM hospital_identity_records WHERE canonical_hospital_id = ?", (cid,)
+            ).fetchone()
+            created = dict(row)
+            self._log_history(
+                entity_type="hospital",
+                entity_id=cid,
+                hospital_id=primary_hospital_id,
+                action="create",
+                changed_by=actor,
+                source_id=hospital.get("source_id"),
+                new=created,
+                summary=f"Created canonical hospital identity {cid}",
+            )
+        return created
+
+    def decide_hospital_identity(
+        self,
+        canonical_hospital_id: str,
+        decision: str,
+        *,
+        evidence: str = "",
+        coordinate_status: Optional[str] = None,
+        admin_actor: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Explicitly approve or reject an identity; PENDING remains the initial state."""
+        actor = self._require_admin_actor(admin_actor)
+        status = str(decision or "").strip().upper()
+        if status not in {"APPROVED", "REJECTED", "PENDING"}:
+            raise ValidationError("decision must be PENDING, APPROVED, or REJECTED.")
+        row = self.conn.execute(
+            "SELECT * FROM hospital_identity_records WHERE canonical_hospital_id = ?",
+            (canonical_hospital_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("Hospital identity record not found.")
+        previous = dict(row)
+        coord_status = previous["coordinate_status"]
+        if coordinate_status is not None:
+            coord_status = str(coordinate_status).strip().upper()
+            if coord_status not in {"VALID", "NO_POINT_APPROVED", "UNKNOWN"}:
+                raise ValidationError("coordinate_status must be VALID, NO_POINT_APPROVED, or UNKNOWN.")
+            if status == "APPROVED" and coord_status == "NO_POINT_APPROVED":
+                hospital = self._ensure_hospital_exists(previous["primary_hospital_id"])
+                if hospital.get("latitude") is not None or hospital.get("longitude") is not None:
+                    raise ValidationError("NO_POINT_APPROVED requires a coordinate-less primary hospital.")
+        now = utc_now_iso()
+        with transaction(self.conn):
+            self.conn.execute(
+                """UPDATE hospital_identity_records SET
+                    identity_status = ?, coordinate_status = ?, identity_evidence = ?,
+                    decided_by = ?, decided_at = ?, updated_at = ?
+                    WHERE canonical_hospital_id = ?""",
+                (
+                    status,
+                    coord_status,
+                    str(evidence or "").strip() or previous["identity_evidence"],
+                    actor if status != "PENDING" else "",
+                    now if status != "PENDING" else None,
+                    now,
+                    canonical_hospital_id,
+                ),
+            )
+            updated = dict(self.conn.execute(
+                "SELECT * FROM hospital_identity_records WHERE canonical_hospital_id = ?",
+                (canonical_hospital_id,),
+            ).fetchone())
+            self._log_history(
+                entity_type="hospital",
+                entity_id=canonical_hospital_id,
+                hospital_id=previous["primary_hospital_id"],
+                action="verify",
+                changed_by=actor,
+                previous=previous,
+                new=updated,
+                summary=f"Identity decision {status} for {canonical_hospital_id}",
+            )
+        return updated
+
+    def add_hospital_alias(
+        self,
+        canonical_hospital_id: str,
+        source_id: str,
+        external_id: str,
+        *,
+        is_primary: bool = False,
+        alias_status: str = "PENDING",
+        evidence: str = "",
+        admin_actor: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        actor = self._require_admin_actor(admin_actor)
+        status = str(alias_status or "PENDING").strip().upper()
+        if status not in {"PENDING", "APPROVED", "REJECTED", "HISTORICAL"}:
+            raise ValidationError("alias_status must be PENDING, APPROVED, REJECTED, or HISTORICAL.")
+        ext = str(external_id or "").strip()
+        if not ext:
+            raise ValidationError("external_id is required.")
+        identity = self.conn.execute(
+            "SELECT * FROM hospital_identity_records WHERE canonical_hospital_id = ?",
+            (canonical_hospital_id,),
+        ).fetchone()
+        if identity is None:
+            raise NotFoundError("Hospital identity record not found.")
+        self._validate_source_exists(source_id)
+        now = utc_now_iso()
+        with transaction(self.conn):
+            try:
+                cur = self.conn.execute(
+                    """INSERT INTO hospital_aliases (
+                        canonical_hospital_id, source_id, external_id, alias_status,
+                        is_primary, evidence, decided_by, decided_at, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        canonical_hospital_id, source_id, ext, status,
+                        1 if is_primary else 0, str(evidence or "").strip(),
+                        actor if status != "PENDING" else "",
+                        now if status != "PENDING" else None,
+                        now, now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                _handle_integrity_error(exc, "add_hospital_alias")
+            row = dict(self.conn.execute(
+                "SELECT * FROM hospital_aliases WHERE alias_id = ?", (cur.lastrowid,)
+            ).fetchone())
+            self._log_history(
+                entity_type="hospital",
+                entity_id=row["alias_id"],
+                hospital_id=identity["primary_hospital_id"],
+                action="create",
+                changed_by=actor,
+                source_id=source_id,
+                new=row,
+                summary=f"Added hospital alias {source_id}/{ext}",
+            )
+        return row
+
+    def add_hospital_alternate_name(
+        self,
+        canonical_hospital_id: str,
+        name: str,
+        *,
+        name_type: str = "ALTERNATE",
+        status: str = "PENDING",
+        evidence: str = "",
+        admin_actor: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        actor = self._require_admin_actor(admin_actor)
+        clean = str(name or "").strip()
+        name_norm = norm_name(clean)
+        if not clean or not name_norm:
+            raise ValidationError("Alternate hospital name is required.")
+        name_type = str(name_type or "ALTERNATE").strip().upper()
+        status = str(status or "PENDING").strip().upper()
+        if name_type not in {"PRIMARY", "ALTERNATE", "LATIN", "LEGACY"}:
+            raise ValidationError("Invalid alternate name type.")
+        if status not in {"PENDING", "APPROVED", "REJECTED"}:
+            raise ValidationError("Alternate name status must be PENDING, APPROVED, or REJECTED.")
+        identity = self.conn.execute(
+            "SELECT * FROM hospital_identity_records WHERE canonical_hospital_id = ?",
+            (canonical_hospital_id,),
+        ).fetchone()
+        if identity is None:
+            raise NotFoundError("Hospital identity record not found.")
+        now = utc_now_iso()
+        with transaction(self.conn):
+            try:
+                cur = self.conn.execute(
+                    """INSERT INTO hospital_alternate_names (
+                        canonical_hospital_id, name, name_norm, name_type, status,
+                        evidence, decided_by, decided_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        canonical_hospital_id, clean, name_norm, name_type, status,
+                        str(evidence or "").strip(), actor if status != "PENDING" else "",
+                        now if status != "PENDING" else None, now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                _handle_integrity_error(exc, "add_hospital_alternate_name")
+            row = dict(self.conn.execute(
+                "SELECT * FROM hospital_alternate_names WHERE alternate_name_id = ?",
+                (cur.lastrowid,),
+            ).fetchone())
+        return row
+
+    def add_hospital_duplicate_candidate(
+        self,
+        left_hospital_id: str,
+        right_hospital_id: str,
+        *,
+        reason: str = "",
+        evidence: str = "",
+        admin_actor: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        actor = self._require_admin_actor(admin_actor)
+        left = self._ensure_hospital_exists(left_hospital_id)
+        right = self._ensure_hospital_exists(right_hospital_id)
+        if left_hospital_id == right_hospital_id:
+            raise ValidationError("A hospital cannot be a duplicate candidate of itself.")
+        a, b = sorted((left_hospital_id, right_hospital_id))
+        now = utc_now_iso()
+        with transaction(self.conn):
+            try:
+                cur = self.conn.execute(
+                    """INSERT INTO hospital_duplicate_candidates (
+                        left_hospital_id, right_hospital_id, candidate_status,
+                        candidate_reason, evidence, decided_by, decided_at, created_at
+                    ) VALUES (?, ?, 'PENDING', ?, ?, '', NULL, ?)""",
+                    (a, b, str(reason or "").strip(), str(evidence or "").strip(), now),
+                )
+            except sqlite3.IntegrityError as exc:
+                _handle_integrity_error(exc, "add_hospital_duplicate_candidate")
+            row = dict(self.conn.execute(
+                "SELECT * FROM hospital_duplicate_candidates WHERE candidate_id = ?",
+                (cur.lastrowid,),
+            ).fetchone())
+            self._log_history(
+                entity_type="hospital",
+                entity_id=row["candidate_id"],
+                hospital_id=a,
+                action="create",
+                changed_by=actor,
+                source_id=left.get("source_id") or right.get("source_id"),
+                new=row,
+                summary=f"Added duplicate candidate {a}/{b}",
+            )
+        return row
+
+    def decide_hospital_duplicate_candidate(
+        self,
+        candidate_id: int,
+        decision: str,
+        *,
+        evidence: str = "",
+        admin_actor: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Approve or reject a duplicate candidate. Approval never merges records."""
+        actor = self._require_admin_actor(admin_actor)
+        status = str(decision or "").strip().upper()
+        if status not in {"PENDING", "APPROVED", "REJECTED"}:
+            raise ValidationError("decision must be PENDING, APPROVED, or REJECTED.")
+        row = self.conn.execute(
+            "SELECT * FROM hospital_duplicate_candidates WHERE candidate_id = ?", (candidate_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("Hospital duplicate candidate not found.")
+        previous = dict(row)
+        now = utc_now_iso()
+        with transaction(self.conn):
+            self.conn.execute(
+                """UPDATE hospital_duplicate_candidates SET
+                    candidate_status = ?, evidence = ?, decided_by = ?, decided_at = ?,
+                    candidate_reason = candidate_reason
+                    WHERE candidate_id = ?""",
+                (
+                    status,
+                    str(evidence or "").strip() or previous["evidence"],
+                    actor if status != "PENDING" else "",
+                    now if status != "PENDING" else None,
+                    candidate_id,
+                ),
+            )
+            updated = dict(self.conn.execute(
+                "SELECT * FROM hospital_duplicate_candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone())
+            self._log_history(
+                entity_type="hospital",
+                entity_id=candidate_id,
+                hospital_id=previous["left_hospital_id"],
+                action="verify",
+                changed_by=actor,
+                previous=previous,
+                new=updated,
+                summary=f"Duplicate candidate decision {status} for {candidate_id}",
+            )
+        return updated
+
+    def decide_hospital_alias(
+        self,
+        alias_id: int,
+        decision: str,
+        *,
+        evidence: str = "",
+        admin_actor: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Approve, reject, or preserve an alias as pending/historical."""
+        actor = self._require_admin_actor(admin_actor)
+        status = str(decision or "").strip().upper()
+        if status not in {"PENDING", "APPROVED", "REJECTED", "HISTORICAL"}:
+            raise ValidationError("decision must be PENDING, APPROVED, REJECTED, or HISTORICAL.")
+        row = self.conn.execute(
+            "SELECT * FROM hospital_aliases WHERE alias_id = ?", (alias_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("Hospital alias not found.")
+        previous = dict(row)
+        now = utc_now_iso()
+        with transaction(self.conn):
+            self.conn.execute(
+                """UPDATE hospital_aliases SET
+                    alias_status = ?, evidence = ?, decided_by = ?, decided_at = ?, last_seen_at = ?
+                    WHERE alias_id = ?""",
+                (
+                    status,
+                    str(evidence or "").strip() or previous["evidence"],
+                    actor if status not in {"PENDING", "HISTORICAL"} else "",
+                    now if status not in {"PENDING", "HISTORICAL"} else None,
+                    now,
+                    alias_id,
+                ),
+            )
+            updated = dict(self.conn.execute(
+                "SELECT * FROM hospital_aliases WHERE alias_id = ?", (alias_id,),
+            ).fetchone())
+        return updated
+
+    def list_hospital_duplicate_candidates(
+        self,
+        candidate_status: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        status = str(candidate_status).strip().upper() if candidate_status is not None else None
+        if status is not None and status not in {"PENDING", "APPROVED", "REJECTED"}:
+            raise ValidationError("candidate_status must be PENDING, APPROVED, or REJECTED.")
+        if status:
+            rows = self.conn.execute(
+                "SELECT * FROM hospital_duplicate_candidates WHERE candidate_status = ? ORDER BY candidate_id",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM hospital_duplicate_candidates ORDER BY candidate_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_verified_canonical_identity_by_hospital(self, hospital_id: str) -> Optional[dict[str, Any]]:
+        """Return only an APPROVED canonical identity with an approved alias mapping."""
+        hid = str(hospital_id or "").strip()
+        if not hid:
+            return None
+        row = self.conn.execute(
+            """SELECT hir.*
+               FROM hospital_identity_records hir
+               JOIN hospital_aliases ha
+                 ON ha.canonical_hospital_id = hir.canonical_hospital_id
+                AND ha.alias_status = 'APPROVED'
+               WHERE hir.primary_hospital_id = ?
+                 AND hir.identity_status = 'APPROVED'
+               LIMIT 1""",
+            (hid,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def is_trusted_canonical_hospital(self, hospital_id: str) -> bool:
+        """True only when both canonical identity and at least one approved alias exist."""
+        return self.get_verified_canonical_identity_by_hospital(hospital_id) is not None
+
+    def list_hospital_aliases(self, canonical_hospital_id: Optional[str] = None) -> list[dict[str, Any]]:
+        if canonical_hospital_id:
+            rows = self.conn.execute(
+                "SELECT * FROM hospital_aliases WHERE canonical_hospital_id = ? ORDER BY alias_id",
+                (canonical_hospital_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT * FROM hospital_aliases ORDER BY alias_id").fetchall()
+        return [dict(row) for row in rows]
+
     def find_hospital_by_source_external_id(
         self, source_id: str, external_id: str
     ) -> Optional[dict[str, Any]]:
@@ -430,9 +852,15 @@ class HospitalReferralRepository:
         return _enrich_status(dict(row)) if row is not None else None
 
     def find_hospital_by_identity(
-        self, name: str, state: str, district: str = "", pincode: str = ""
+        self,
+        name: str,
+        state: str,
+        district: str = "",
+        pincode: str = "",
+        *,
+        name_latin: str = "",
     ) -> Optional[dict[str, Any]]:
-        name_norm = norm_name(name)
+        name_norm, _ = normalize_hospital_name_key(name, name_latin)
         if not name_norm:
             return None
         try:
@@ -470,7 +898,129 @@ class HospitalReferralRepository:
             ),
         }
 
-    def list_hospitals(
+    def get_hospital_details_batch(
+        self,
+        hospital_ids: list[str],
+        *,
+        hospitals_by_id: Optional[dict[str, dict[str, Any]]] = None,
+        max_age_hours: int = DEFAULT_STALE_AFTER_HOURS,
+        now: Optional[datetime] = None,
+        chunk_size: int = 500,
+    ) -> dict[str, dict[str, Any]]:
+        """Load hospital details for multiple IDs using batched IN queries (avoids N+1)."""
+        step = max(1, int(chunk_size))
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in hospital_ids:
+            hid = str(raw_id or "").strip()
+            if hid and hid not in seen:
+                seen.add(hid)
+                unique_ids.append(hid)
+        if not unique_ids:
+            return {}
+
+        supplied = hospitals_by_id or {}
+        found_hospitals: dict[str, dict[str, Any]] = {}
+        missing_ids: list[str] = []
+        for hid in unique_ids:
+            if hid in supplied and isinstance(supplied[hid], dict):
+                found_hospitals[hid] = supplied[hid]
+            else:
+                missing_ids.append(hid)
+
+        for start in range(0, len(missing_ids), step):
+            chunk = missing_ids[start : start + step]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT * FROM hospitals WHERE hospital_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                item = _enrich_status(dict(r), max_age_hours=max_age_hours, now=now)
+                found_hospitals[item["hospital_id"]] = item
+
+        ordered_ids = [hid for hid in unique_ids if hid in found_hospitals]
+        if not ordered_ids:
+            return {}
+
+        contacts_map: dict[str, list[dict[str, Any]]] = {hid: [] for hid in ordered_ids}
+        services_map: dict[str, list[dict[str, Any]]] = {hid: [] for hid in ordered_ids}
+        facilities_map: dict[str, Optional[dict[str, Any]]] = {hid: None for hid in ordered_ids}
+        asv_map: dict[str, list[dict[str, Any]]] = {hid: [] for hid in ordered_ids}
+
+        for start in range(0, len(ordered_ids), step):
+            chunk = ordered_ids[start : start + step]
+            placeholders = ",".join("?" for _ in chunk)
+
+            for r in self.conn.execute(
+                f"""
+                SELECT * FROM hospital_contacts
+                WHERE hospital_id IN ({placeholders})
+                ORDER BY is_primary DESC, contact_type ASC, contact_id ASC
+                """,
+                chunk,
+            ).fetchall():
+                item = _enrich_status(dict(r), max_age_hours=max_age_hours, now=now)
+                contacts_map[item["hospital_id"]].append(item)
+
+            for r in self.conn.execute(
+                f"""
+                SELECT * FROM hospital_emergency_services
+                WHERE hospital_id IN ({placeholders})
+                ORDER BY service_code ASC
+                """,
+                chunk,
+            ).fetchall():
+                item = _enrich_status(dict(r), max_age_hours=max_age_hours, now=now)
+                services_map[item["hospital_id"]].append(item)
+
+            for r in self.conn.execute(
+                f"""
+                SELECT * FROM hospital_facilities
+                WHERE hospital_id IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall():
+                item = _enrich_status(dict(r), max_age_hours=max_age_hours, now=now)
+                facilities_map[item["hospital_id"]] = item
+
+            for r in self.conn.execute(
+                f"""
+                SELECT * FROM asv_stock_records
+                WHERE hospital_id IN ({placeholders})
+                ORDER BY last_updated_at DESC, stock_id DESC
+                """,
+                chunk,
+            ).fetchall():
+                item = _enrich_status(dict(r), max_age_hours=max_age_hours, now=now)
+                asv_map[item["hospital_id"]].append(item)
+
+        return {
+            hid: {
+                "hospital": found_hospitals[hid],
+                "contacts": contacts_map[hid],
+                "emergency_services": services_map[hid],
+                "facility": facilities_map[hid],
+                "asv_stock": asv_map[hid],
+            }
+            for hid in ordered_ids
+        }
+
+    @staticmethod
+    def _validate_bbox_bound(value: Optional[float], field_name: str) -> Optional[float]:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValidationError(f"{field_name} must be a finite number.")
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Invalid {field_name}: {value!r}") from exc
+        if not math.isfinite(num):
+            raise ValidationError(f"{field_name} must be a finite number.")
+        return num
+
+    def _build_hospital_filters(
         self,
         *,
         state: Optional[str] = None,
@@ -478,13 +1028,15 @@ class HospitalReferralRepository:
         city: Optional[str] = None,
         query: Optional[str] = None,
         facility_type: Optional[str] = None,
-        verification_status: Optional[str] = None,
         active_only: bool = True,
         has_icu: Optional[bool] = None,
         has_asv_stock: Optional[bool] = None,
-        max_age_hours: int = DEFAULT_STALE_AFTER_HOURS,
-        now: Optional[datetime] = None,
-    ) -> list[dict[str, Any]]:
+        include_synthetic_asv: bool = False,
+        min_lat: Optional[float] = None,
+        max_lat: Optional[float] = None,
+        min_lon: Optional[float] = None,
+        max_lon: Optional[float] = None,
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -507,28 +1059,186 @@ class HospitalReferralRepository:
         if facility_type:
             clauses.append("h.facility_type = ?")
             params.append(validate_enum(facility_type, FacilityType, "facility_type"))
+
+        min_lat_f = self._validate_bbox_bound(min_lat, "min_lat")
+        max_lat_f = self._validate_bbox_bound(max_lat, "max_lat")
+        min_lon_f = self._validate_bbox_bound(min_lon, "min_lon")
+        max_lon_f = self._validate_bbox_bound(max_lon, "max_lon")
+        if min_lat_f is not None and max_lat_f is not None and min_lat_f > max_lat_f:
+            raise ValidationError("min_lat cannot exceed max_lat.")
+        if min_lon_f is not None and max_lon_f is not None and min_lon_f > max_lon_f:
+            raise ValidationError("min_lon cannot exceed max_lon.")
+
+        if min_lat_f is not None and max_lat_f is not None:
+            clauses.append("h.latitude BETWEEN ? AND ?")
+            params.extend([min_lat_f, max_lat_f])
+        elif min_lat_f is not None:
+            clauses.append("h.latitude >= ?")
+            params.append(min_lat_f)
+        elif max_lat_f is not None:
+            clauses.append("h.latitude <= ?")
+            params.append(max_lat_f)
+
+        if min_lon_f is not None and max_lon_f is not None:
+            clauses.append("h.longitude BETWEEN ? AND ?")
+            params.extend([min_lon_f, max_lon_f])
+        elif min_lon_f is not None:
+            clauses.append("h.longitude >= ?")
+            params.append(min_lon_f)
+        elif max_lon_f is not None:
+            clauses.append("h.longitude <= ?")
+            params.append(max_lon_f)
+
         if has_icu is True:
             clauses.append(
                 "EXISTS (SELECT 1 FROM hospital_facilities f "
                 "WHERE f.hospital_id = h.hospital_id AND f.has_icu = 1)"
             )
         if has_asv_stock is True:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM asv_stock_records a "
-                "WHERE a.hospital_id = h.hospital_id "
-                "AND a.availability_status IN ('in_stock', 'low_stock'))"
-            )
+            if include_synthetic_asv:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM asv_stock_records a "
+                    "WHERE a.hospital_id = h.hospital_id "
+                    "AND a.availability_status IN ('in_stock', 'low_stock'))"
+                )
+            else:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM asv_stock_records a "
+                    "WHERE a.hospital_id = h.hospital_id "
+                    "AND a.availability_status IN ('in_stock', 'low_stock') "
+                    "AND a.is_synthetic = 0 "
+                    "AND a.verification_status != ? "
+                    "AND a.data_label != ?)"
+                )
+                params.extend([VerificationStatus.SIMULATED.value, DEMONSTRATION_DATA_LABEL])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    def count_hospitals(
+        self,
+        *,
+        state: Optional[str] = None,
+        district: Optional[str] = None,
+        city: Optional[str] = None,
+        query: Optional[str] = None,
+        facility_type: Optional[str] = None,
+        verification_status: Optional[str] = None,
+        active_only: bool = True,
+        has_icu: Optional[bool] = None,
+        has_asv_stock: Optional[bool] = None,
+        include_synthetic_asv: bool = False,
+        min_lat: Optional[float] = None,
+        max_lat: Optional[float] = None,
+        min_lon: Optional[float] = None,
+        max_lon: Optional[float] = None,
+        max_age_hours: int = DEFAULT_STALE_AFTER_HOURS,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """Count hospitals matching filters without loading rows when status is unset."""
+        where_sql, params = self._build_hospital_filters(
+            state=state,
+            district=district,
+            city=city,
+            query=query,
+            facility_type=facility_type,
+            active_only=active_only,
+            has_icu=has_icu,
+            has_asv_stock=has_asv_stock,
+            include_synthetic_asv=include_synthetic_asv,
+            min_lat=min_lat,
+            max_lat=max_lat,
+            min_lon=min_lon,
+            max_lon=max_lon,
+        )
+        if not verification_status:
+            row = self.conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM hospitals h {where_sql}",
+                params,
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+        wanted = validate_enum(verification_status, VerificationStatus, "verification_status")
         rows = self.conn.execute(
-            f"SELECT h.* FROM hospitals h {where_sql} ORDER BY h.state ASC, h.name ASC",
+            f"SELECT verification_status, last_verified_at, last_updated_at FROM hospitals h {where_sql}",
             params,
         ).fetchall()
+        return sum(
+            1
+            for r in rows
+            if compute_effective_status(
+                r["verification_status"],
+                last_verified_at=r["last_verified_at"],
+                last_updated_at=r["last_updated_at"],
+                max_age_hours=max_age_hours,
+                now=now,
+            )
+            == wanted
+        )
+
+    def list_hospitals(
+        self,
+        *,
+        state: Optional[str] = None,
+        district: Optional[str] = None,
+        city: Optional[str] = None,
+        query: Optional[str] = None,
+        facility_type: Optional[str] = None,
+        verification_status: Optional[str] = None,
+        active_only: bool = True,
+        has_icu: Optional[bool] = None,
+        has_asv_stock: Optional[bool] = None,
+        include_synthetic_asv: bool = False,
+        min_lat: Optional[float] = None,
+        max_lat: Optional[float] = None,
+        min_lon: Optional[float] = None,
+        max_lon: Optional[float] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        max_age_hours: int = DEFAULT_STALE_AFTER_HOURS,
+        now: Optional[datetime] = None,
+    ) -> list[dict[str, Any]]:
+        clean_limit = validate_non_negative_int(limit, "limit")
+        clean_offset = validate_non_negative_int(offset, "offset")
+        if clean_offset is None:
+            clean_offset = 0
+
+        where_sql, params = self._build_hospital_filters(
+            state=state,
+            district=district,
+            city=city,
+            query=query,
+            facility_type=facility_type,
+            active_only=active_only,
+            has_icu=has_icu,
+            has_asv_stock=has_asv_stock,
+            include_synthetic_asv=include_synthetic_asv,
+            min_lat=min_lat,
+            max_lat=max_lat,
+            min_lon=min_lon,
+            max_lon=max_lon,
+        )
+
+        sql = f"SELECT h.* FROM hospitals h {where_sql} ORDER BY h.state ASC, h.name ASC"
+        query_params = list(params)
+        if not verification_status:
+            if clean_limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                query_params.extend([clean_limit, clean_offset])
+            elif clean_offset > 0:
+                sql += " LIMIT -1 OFFSET ?"
+                query_params.append(clean_offset)
+
+        rows = self.conn.execute(sql, query_params).fetchall()
         results = [_enrich_status(dict(r), max_age_hours=max_age_hours, now=now) for r in rows]
 
         if verification_status:
             wanted = validate_enum(verification_status, VerificationStatus, "verification_status")
             results = [r for r in results if r["effective_status"] == wanted]
+            if clean_limit is not None:
+                results = results[clean_offset : clean_offset + clean_limit]
+            elif clean_offset > 0:
+                results = results[clean_offset:]
         return results
 
     def update_hospital(
@@ -553,7 +1263,7 @@ class HospitalReferralRepository:
 
         if "name" in fields:
             clean = str(fields["name"] or "").strip()
-            nm = norm_name(clean)
+            nm, _ = normalize_hospital_name_key(clean)
             if not nm:
                 raise ValidationError("Hospital name cannot be empty.")
             updates["name"] = clean

@@ -1,7 +1,9 @@
 """Models, constants, validation, and status helpers for the Hospital Referral System."""
 
 import hashlib
+import math
 import re
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
@@ -195,7 +197,9 @@ def normalize_state(state: str) -> tuple[str, str, str]:
         display, code = _STATE_BY_CODE[upper]
         return display, norm_name(display), code
 
-    cleaned = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+    decomposed = unicodedata.normalize("NFKD", raw)
+    folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
     cleaned = _STATE_ALIASES.get(cleaned, cleaned)
     if cleaned not in INDIAN_STATES_AND_UTS:
         raise ValidationError(f"Unrecognized Indian state or union territory: {state!r}")
@@ -223,6 +227,12 @@ def validate_coordinates(
         raise ValidationError("Both latitude and longitude must be provided together.")
     lat = float(latitude)
     lon = float(longitude)
+    if not math.isfinite(lat) or not math.isfinite(lon):
+        raise ValidationError("Latitude and longitude must be finite numbers.")
+    if not (-90.0 <= lat <= 90.0):
+        raise ValidationError(f"Latitude out of range [-90.0, 90.0]: {lat}")
+    if not (-180.0 <= lon <= 180.0):
+        raise ValidationError(f"Longitude out of range [-180.0, 180.0]: {lon}")
     if not (6.0 <= lat <= 37.6):
         raise ValidationError(f"Latitude out of India range [6.0, 37.6]: {lat}")
     if not (68.0 <= lon <= 97.5):
@@ -301,18 +311,45 @@ def validate_verification_and_label(
     return status, synthetic_flag, label
 
 
+def _fold_to_ascii_slug(value: Optional[str]) -> str:
+    """NFKD-fold Latin diacritics and return a canonical snake_case ASCII slug."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", text)
+    folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return norm_name(folded)
+
+
+def normalize_hospital_name_key(name: Optional[str], name_latin: Optional[str] = "") -> tuple[str, str]:
+    """Normalize a hospital name with NFKD folding and optional Latin fallback.
+
+    Returns ``(name_norm, source)`` where ``source`` is ``"primary"``, ``"latin"``,
+    or ``""`` when neither input produces a valid alphanumeric identifier.
+    """
+    primary_slug = _fold_to_ascii_slug(name)
+    if primary_slug:
+        return primary_slug, "primary"
+    latin_slug = _fold_to_ascii_slug(name_latin)
+    if latin_slug:
+        return latin_slug, "latin"
+    return "", ""
+
+
 def generate_hospital_id(
     state: str,
     name: str,
     district: str = "",
     pincode: str = "",
+    *,
+    name_latin: str = "",
 ) -> str:
     """Generate a deterministic, consistent hospital identifier across India.
 
     Format: HOSP-IN-<STATE_CODE>-<8-CHAR-SHA1>
     """
     _, state_norm, state_code = normalize_state(state)
-    name_norm = norm_name(name)
+    name_norm, _ = normalize_hospital_name_key(name, name_latin)
     if not name_norm:
         raise ValidationError("Hospital name must contain at least one alphanumeric character.")
     district_norm = norm_name(district)

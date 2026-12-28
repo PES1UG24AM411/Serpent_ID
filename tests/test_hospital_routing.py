@@ -113,6 +113,27 @@ class TestSingleRouteAndValidation(unittest.TestCase):
         self.assertEqual(nan_dest.status, "invalid_coordinates")
         session.get.assert_not_called()
 
+    def test_partial_nan_infinite_and_global_range_destinations_never_call_api(self):
+        session = MagicMock()
+        hospitals = [
+            {"hospital_id": "H-LAT", "latitude": 12.975, "longitude": None},
+            {"hospital_id": "H-LON", "latitude": None, "longitude": 77.600},
+            {"hospital_id": "H-NAN", "latitude": float("nan"), "longitude": 77.600},
+            {"hospital_id": "H-INF", "latitude": 12.975, "longitude": float("inf")},
+            {"hospital_id": "H-LAT-RANGE", "latitude": 91.0, "longitude": 77.600},
+            {"hospital_id": "H-LON-RANGE", "latitude": 12.975, "longitude": 181.0},
+        ]
+
+        results = route_hospitals(self.origin, hospitals, conn=None, session=session)
+
+        session.get.assert_not_called()
+        self.assertEqual(len(results), len(hospitals))
+        for result in results:
+            self.assertEqual(result.status, "invalid_coordinates")
+            self.assertIsNone(result.driving_distance_km)
+            self.assertIsNone(result.driving_distance_meters)
+            self.assertIsNone(result.eta_minutes)
+
     def test_unreachable_timeout_http_and_malformed_never_invent_values(self):
         session = MagicMock()
 

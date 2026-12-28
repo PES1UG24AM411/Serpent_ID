@@ -258,9 +258,109 @@ def _migration_002_route_cache(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_004_hospital_identity_architecture(conn: sqlite3.Connection) -> None:
+    """Add conservative canonical identity, alias, name, and duplicate-candidate tables."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS hospital_identity_records (
+            canonical_hospital_id TEXT PRIMARY KEY,
+            primary_hospital_id TEXT NOT NULL REFERENCES hospitals(hospital_id) ON DELETE RESTRICT,
+            identity_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+                identity_status IN ('PENDING', 'APPROVED', 'REJECTED')
+            ),
+            coordinate_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (
+                coordinate_status IN ('VALID', 'NO_POINT_APPROVED', 'UNKNOWN')
+            ),
+            identity_evidence TEXT NOT NULL DEFAULT '',
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_hospital_identity_primary
+            ON hospital_identity_records(primary_hospital_id);
+
+        CREATE TABLE IF NOT EXISTS hospital_aliases (
+            alias_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            canonical_hospital_id TEXT NOT NULL
+                REFERENCES hospital_identity_records(canonical_hospital_id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES data_sources(source_id) ON DELETE RESTRICT,
+            external_id TEXT NOT NULL,
+            alias_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+                alias_status IN ('PENDING', 'APPROVED', 'REJECTED', 'HISTORICAL')
+            ),
+            is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+            evidence TEXT NOT NULL DEFAULT '',
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            UNIQUE (source_id, external_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_hospital_alias_canonical
+            ON hospital_aliases(canonical_hospital_id, alias_status);
+        CREATE INDEX IF NOT EXISTS idx_hospital_alias_source_external
+            ON hospital_aliases(source_id, external_id);
+
+        CREATE TABLE IF NOT EXISTS hospital_alternate_names (
+            alternate_name_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            canonical_hospital_id TEXT NOT NULL
+                REFERENCES hospital_identity_records(canonical_hospital_id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            name_norm TEXT NOT NULL,
+            name_type TEXT NOT NULL DEFAULT 'ALTERNATE' CHECK (
+                name_type IN ('PRIMARY', 'ALTERNATE', 'LATIN', 'LEGACY')
+            ),
+            status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+                status IN ('PENDING', 'APPROVED', 'REJECTED')
+            ),
+            evidence TEXT NOT NULL DEFAULT '',
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (canonical_hospital_id, name_norm, name_type)
+        );
+
+        CREATE TABLE IF NOT EXISTS hospital_duplicate_candidates (
+            candidate_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            left_hospital_id TEXT NOT NULL REFERENCES hospitals(hospital_id) ON DELETE CASCADE,
+            right_hospital_id TEXT NOT NULL REFERENCES hospitals(hospital_id) ON DELETE CASCADE,
+            candidate_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+                candidate_status IN ('PENDING', 'APPROVED', 'REJECTED')
+            ),
+            candidate_reason TEXT NOT NULL DEFAULT '',
+            evidence TEXT NOT NULL DEFAULT '',
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT,
+            created_at TEXT NOT NULL,
+            CHECK (left_hospital_id != right_hospital_id),
+            UNIQUE (left_hospital_id, right_hospital_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_hospital_duplicate_status
+            ON hospital_duplicate_candidates(candidate_status);
+        """
+    )
+
+
+def _migration_003_active_coords_index(conn: sqlite3.Connection) -> None:
+    """Add composite index supporting active bounding-box hospital queries."""
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_hospitals_active_coords
+            ON hospitals(is_active, latitude, longitude)
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "initial_hospital_referral_schema", _migration_001_initial_schema),
     (2, "add_route_cache", _migration_002_route_cache),
+    (3, "add_active_coords_index", _migration_003_active_coords_index),
+    (4, "add_hospital_identity_architecture", _migration_004_hospital_identity_architecture),
 ]
 
 

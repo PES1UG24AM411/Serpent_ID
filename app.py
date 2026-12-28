@@ -9,9 +9,6 @@ from PIL import ImageOps
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-import os
-import secrets
-
 import torch
 import timm
 from timm.data import resolve_model_data_config, create_transform
@@ -270,6 +267,14 @@ def load_deep_learning_model():
 dl_model, class_labels, dl_transform = load_deep_learning_model()
 
 
+@st.cache_data(show_spinner=False)
+def _load_workbook_cached(workbook_path: str, mtime_ns: int):
+    df = pd.read_excel(workbook_path, sheet_name=SHEET).fillna("")
+    for c in df.columns:
+        df[c] = df[c].astype(str).replace("nan", "")
+    return df
+
+
 def load_data():
     if not WORKBOOK.exists():
         st.error(f"Dataset workbook not found: {WORKBOOK}")
@@ -501,7 +506,10 @@ def approve_pending(submission_id):
     return True, "Approved. The species record and available image have been added to the reference dataset."
 
 
-df = load_data()
+if not WORKBOOK.exists():
+    st.error(f"Dataset workbook not found: {WORKBOOK}")
+    st.stop()
+df = _load_workbook_cached(str(WORKBOOK), WORKBOOK.stat().st_mtime_ns)
 
 with st.sidebar:
     st.markdown(
@@ -967,13 +975,65 @@ elif page == "Nearby Hospitals":
         conn = init_db()
         try:
             repo = HospitalReferralRepository(conn)
-            saved_hospitals = repo.list_hospitals()
-            if not saved_hospitals:
-                st.info("No hospitals saved in the local database yet.")
+            bc1, bc2, bc3 = st.columns([2, 1, 1])
+            with bc1:
+                browse_query = st.text_input(
+                    "Filter saved hospitals (name / city / district)",
+                    key="browse_hospital_query",
+                )
+            with bc2:
+                browse_state = st.text_input(
+                    "State / UT (optional)",
+                    key="browse_hospital_state",
+                )
+            browse_page_size = 25
+            try:
+                total_saved = repo.count_hospitals(
+                    state=browse_state.strip() or None,
+                    query=browse_query.strip() or None,
+                    active_only=True,
+                )
+            except ValidationError as exc:
+                st.error(str(exc))
+                total_saved = 0
+                saved_hospitals = []
             else:
-                st.caption(f"{len(saved_hospitals)} hospital(s) currently stored locally.")
+                total_pages = max(1, (total_saved + browse_page_size - 1) // browse_page_size)
+                with bc3:
+                    browse_page = int(
+                        st.number_input(
+                            "Page",
+                            min_value=1,
+                            max_value=total_pages,
+                            value=1,
+                            step=1,
+                            key="browse_hospital_page",
+                        )
+                    )
+                offset = (browse_page - 1) * browse_page_size
+                saved_hospitals = repo.list_hospitals(
+                    state=browse_state.strip() or None,
+                    query=browse_query.strip() or None,
+                    active_only=True,
+                    limit=browse_page_size,
+                    offset=offset,
+                )
+
+            if not saved_hospitals:
+                st.info("No saved hospitals match the current filter.")
+            else:
+                st.caption(
+                    f"Showing {len(saved_hospitals)} of {total_saved} saved hospital(s) "
+                    f"(page {browse_page}/{total_pages})."
+                )
+                details_map = repo.get_hospital_details_batch(
+                    [h["hospital_id"] for h in saved_hospitals],
+                    hospitals_by_id={h["hospital_id"]: h for h in saved_hospitals},
+                )
                 for hosp in saved_hospitals:
-                    _render_hospital_card(repo.get_hospital_detail(hosp["hospital_id"]))
+                    detail = details_map.get(hosp["hospital_id"])
+                    if detail is not None:
+                        _render_hospital_card(detail)
         finally:
             conn.close()
 
@@ -1079,131 +1139,178 @@ elif page == "Admin Management":
         st.markdown('<h3 style="font-family:Playfair Display,serif;">Hospital Referral Admin Management</h3>', unsafe_allow_html=True)
         st.caption("Session gate only; integrate with the deployment identity provider for production authorization.")
         conn = init_db()
-        repo = HospitalReferralRepository(conn)
+        try:
+            repo = HospitalReferralRepository(conn)
 
-        tabs = st.tabs(["Hospitals", "Emergency & ICU", "ASV Stock", "Update History"])
-
-        with tabs[0]:
-            hospital_list = repo.list_hospitals(active_only=False)
-            options = {h["hospital_id"]: h["name"] for h in hospital_list}
-            mode = st.radio("Hospital action", ["Add", "Edit"], horizontal=True)
-            if mode == "Edit":
-                selected = st.selectbox("Hospital", [""] + list(options), format_func=lambda hid: options.get(hid, "Select"))
+            admin_page_size = 50
+            fc1, fc2, fc3 = st.columns([2, 1, 1])
+            with fc1:
+                admin_query = st.text_input(
+                    "Search hospitals (name / city / district)",
+                    key="admin_hospital_query",
+                )
+            with fc2:
+                admin_state = st.text_input(
+                    "State / UT filter (optional)",
+                    key="admin_hospital_state",
+                )
+            try:
+                admin_total = repo.count_hospitals(
+                    state=admin_state.strip() or None,
+                    query=admin_query.strip() or None,
+                    active_only=False,
+                )
+            except ValidationError as exc:
+                st.error(str(exc))
+                admin_total = 0
+                admin_hospitals = []
+                admin_page = 1
+                admin_total_pages = 1
             else:
-                selected = ""
+                admin_total_pages = max(1, (admin_total + admin_page_size - 1) // admin_page_size)
+                with fc3:
+                    admin_page = int(
+                        st.number_input(
+                            "Page",
+                            min_value=1,
+                            max_value=admin_total_pages,
+                            value=1,
+                            step=1,
+                            key="admin_hospital_page",
+                        )
+                    )
+                admin_offset = (admin_page - 1) * admin_page_size
+                admin_hospitals = repo.list_hospitals(
+                    state=admin_state.strip() or None,
+                    query=admin_query.strip() or None,
+                    active_only=False,
+                    limit=admin_page_size,
+                    offset=admin_offset,
+                )
 
-            previous = repo.get_hospital(selected) if selected else None
-            with st.form("hospital_admin_form"):
-                name = st.text_input("Hospital name", value=previous["name"] if previous else "")
-                state = st.text_input("Indian state / UT", value=previous["state"] if previous else "")
-                district = st.text_input("District", value=previous["district"] if previous else "")
-                city = st.text_input("City", value=previous["city"] if previous else "")
-                pincode = st.text_input("PIN code", value=previous["pincode"] if previous else "")
-                lat = st.text_input("Latitude", value="" if not previous or previous["latitude"] is None else str(previous["latitude"]))
-                lon = st.text_input("Longitude", value="" if not previous or previous["longitude"] is None else str(previous["longitude"]))
-                status = st.selectbox("Verification status", ["verified", "simulated", "unavailable", "outdated"], index=["verified", "simulated", "unavailable", "outdated"].index(previous["verification_status"] if previous else "unavailable") )
-                notes = st.text_area("Notes", value=previous["notes"] if previous else "")
-                submit = st.form_submit_button("Save hospital")
+            st.caption(
+                f"Showing {len(admin_hospitals)} of {admin_total} hospital(s) "
+                f"(page {admin_page}/{admin_total_pages}, up to {admin_page_size} per page)."
+            )
+            hosp_options = {h["hospital_id"]: h["name"] for h in admin_hospitals}
 
-            if submit:
-                try:
-                    values = {
-                        "name": name, "district": district, "city": city, "pincode": pincode,
-                        "verification_status": status, "notes": notes,
-                    }
-                    lat_value = float(lat) if lat.strip() else None
-                    lon_value = float(lon) if lon.strip() else None
-                    values.update(latitude=lat_value, longitude=lon_value)
-                    if selected:
-                        repo.update_hospital(selected, admin_actor=admin_actor, **values)
-                    else:
-                        repo.create_hospital(name, state, district=district, city=city, pincode=pincode,
-                                             latitude=lat_value, longitude=lon_value,
-                                             verification_status=status, notes=notes,
-                                             admin_actor=admin_actor)
-                    st.success("Hospital record saved.")
-                    st.rerun()
-                except (ValidationError, AuthorisationError, ValueError) as exc:
-                    st.error(str(exc))
+            tabs = st.tabs(["Hospitals", "Emergency & ICU", "ASV Stock", "Update History"])
 
-        with tabs[1]:
-            hospital_list = repo.list_hospitals(active_only=False)
-            hosp_options = {h["hospital_id"]: h["name"] for h in hospital_list}
-            hid = st.selectbox("Hospital for emergency / ICU data", [""] + list(hosp_options), format_func=lambda x: hosp_options.get(x, "Select"), key="admin_service_hospital")
-            if hid:
-                with st.form("emergency_facility_form"):
-                    service_name = st.text_input("Emergency service name", value="Emergency Department")
-                    service_code = st.text_input("Service code", value="emergency_department")
-                    is_available = st.checkbox("Service available")
-                    is_24x7 = st.checkbox("Available 24x7")
-                    has_icu = st.checkbox("ICU available")
-                    icu_total = st.number_input("ICU beds total", min_value=0, value=0)
-                    icu_available = st.number_input("ICU beds available", min_value=0, value=0)
-                    status = st.selectbox("Facility verification status", ["verified", "simulated", "unavailable", "outdated"])
-                    save = st.form_submit_button("Save emergency & ICU data")
-                if save:
+            with tabs[0]:
+                options = hosp_options
+                mode = st.radio("Hospital action", ["Add", "Edit"], horizontal=True)
+                if mode == "Edit":
+                    selected = st.selectbox("Hospital", [""] + list(options), format_func=lambda hid: options.get(hid, "Select"))
+                else:
+                    selected = ""
+
+                previous = repo.get_hospital(selected) if selected else None
+                with st.form("hospital_admin_form"):
+                    name = st.text_input("Hospital name", value=previous["name"] if previous else "")
+                    state = st.text_input("Indian state / UT", value=previous["state"] if previous else "")
+                    district = st.text_input("District", value=previous["district"] if previous else "")
+                    city = st.text_input("City", value=previous["city"] if previous else "")
+                    pincode = st.text_input("PIN code", value=previous["pincode"] if previous else "")
+                    lat = st.text_input("Latitude", value="" if not previous or previous["latitude"] is None else str(previous["latitude"]))
+                    lon = st.text_input("Longitude", value="" if not previous or previous["longitude"] is None else str(previous["longitude"]))
+                    status = st.selectbox("Verification status", ["verified", "simulated", "unavailable", "outdated"], index=["verified", "simulated", "unavailable", "outdated"].index(previous["verification_status"] if previous else "unavailable") )
+                    notes = st.text_area("Notes", value=previous["notes"] if previous else "")
+                    submit = st.form_submit_button("Save hospital")
+
+                if submit:
                     try:
-                        repo.upsert_emergency_service(hid, service_code, service_name,
-                                                      is_available=is_available, is_24x7=is_24x7,
-                                                      verification_status=status,
-                                                      changed_by=admin_actor["identity"])
-                        repo.upsert_facility(hid, has_icu=has_icu,
-                                             icu_beds_total=int(icu_total),
-                                             icu_beds_available=int(icu_available),
-                                             verification_status=status,
-                                             changed_by=admin_actor["identity"])
-                        st.success("Emergency and ICU information saved.")
-                        st.rerun()
-                    except (ValidationError, AuthorisationError) as exc:
-                        st.error(str(exc))
-
-        with tabs[2]:
-            hospital_list = repo.list_hospitals(active_only=False)
-            hosp_options = {h["hospital_id"]: h["name"] for h in hospital_list}
-            hid = st.selectbox("Hospital for ASV stock", [""] + list(hosp_options), format_func=lambda x: hosp_options.get(x, "Select"), key="admin_asv_hospital")
-            if hid:
-                existing = repo.list_asv_stock(hospital_id=hid)
-                stock_options = {str(r["stock_id"]): f"#{r['stock_id']} {r['asv_type']} — {r['effective_status']}" for r in existing}
-                stock_id_text = st.selectbox("Existing stock (optional)", [""] + list(stock_options), format_func=lambda x: stock_options.get(x, "Add new stock"))
-                previous = repo.get_asv_stock(int(stock_id_text)) if stock_id_text else None
-                with st.form("asv_admin_form"):
-                    asv_type = st.selectbox("ASV type", ["polyvalent", "monovalent", "unspecified"], index=["polyvalent", "monovalent", "unspecified"].index(previous["asv_type"] if previous else "polyvalent") )
-                    manufacturer = st.text_input("Manufacturer", value=previous["manufacturer"] if previous else "")
-                    batch = st.text_input("Batch number", value=previous["batch_number"] if previous else "")
-                    quantity = st.number_input("Quantity (vials)", min_value=0, value=int(previous["quantity_vials"] or 0) if previous else 0)
-                    threshold = st.number_input("Low-stock threshold", min_value=0, value=int(previous["min_threshold_vials"] or 0) if previous else 0)
-                    synthetic = st.checkbox("Synthetic / demonstration data", value=bool(previous and previous["is_synthetic"]))
-                    status = st.selectbox("Verification status", ["verified", "simulated", "unavailable", "outdated"], index=["verified", "simulated", "unavailable", "outdated"].index(previous["verification_status"] if previous else "unavailable"))
-                    if synthetic:
-                        st.warning("DEMONSTRATION DATA: synthetic ASV stock is never real stock.")
-                    save = st.form_submit_button("Save ASV stock")
-                if save:
-                    try:
-                        fields = dict(asv_type=asv_type, manufacturer=manufacturer, batch_number=batch,
-                                      quantity_vials=int(quantity), min_threshold_vials=int(threshold),
-                                      is_synthetic=synthetic, verification_status=status)
-                        if previous:
-                            repo.update_asv_stock(int(stock_id_text), admin_actor=admin_actor, **fields)
+                        values = {
+                            "name": name, "district": district, "city": city, "pincode": pincode,
+                            "verification_status": status, "notes": notes,
+                        }
+                        lat_value = float(lat) if lat.strip() else None
+                        lon_value = float(lon) if lon.strip() else None
+                        values.update(latitude=lat_value, longitude=lon_value)
+                        if selected:
+                            repo.update_hospital(selected, admin_actor=admin_actor, **values)
                         else:
-                            repo.add_asv_stock(hid, asv_type, manufacturer=manufacturer, batch_number=batch,
-                                               quantity_vials=int(quantity), min_threshold_vials=int(threshold),
-                                               is_synthetic=synthetic, verification_status=status,
-                                               admin_actor=admin_actor)
-                        st.success("ASV stock record saved.")
+                            repo.create_hospital(name, state, district=district, city=city, pincode=pincode,
+                                                 latitude=lat_value, longitude=lon_value,
+                                                 verification_status=status, notes=notes,
+                                                 admin_actor=admin_actor)
+                        st.success("Hospital record saved.")
                         st.rerun()
-                    except (ValidationError, AuthorisationError) as exc:
+                    except (ValidationError, AuthorisationError, ValueError) as exc:
                         st.error(str(exc))
 
-        with tabs[3]:
-            hospital_list = repo.list_hospitals(active_only=False)
-            hosp_options = {h["hospital_id"]: h["name"] for h in hospital_list}
-            hid = st.selectbox("Hospital history", [""] + list(hosp_options), format_func=lambda x: hosp_options.get(x, "All hospitals"), key="admin_history_hospital")
-            history = repo.list_update_history(hospital_id=hid or None, limit=200)
-            if history:
-                st.dataframe(history, use_container_width=True)
-            else:
-                st.info("No update history recorded.")
-        conn.close()
+            with tabs[1]:
+                hid = st.selectbox("Hospital for emergency / ICU data", [""] + list(hosp_options), format_func=lambda x: hosp_options.get(x, "Select"), key="admin_service_hospital")
+                if hid:
+                    with st.form("emergency_facility_form"):
+                        service_name = st.text_input("Emergency service name", value="Emergency Department")
+                        service_code = st.text_input("Service code", value="emergency_department")
+                        is_available = st.checkbox("Service available")
+                        is_24x7 = st.checkbox("Available 24x7")
+                        has_icu = st.checkbox("ICU available")
+                        icu_total = st.number_input("ICU beds total", min_value=0, value=0)
+                        icu_available = st.number_input("ICU beds available", min_value=0, value=0)
+                        status = st.selectbox("Facility verification status", ["verified", "simulated", "unavailable", "outdated"])
+                        save = st.form_submit_button("Save emergency & ICU data")
+                    if save:
+                        try:
+                            repo.upsert_emergency_service(hid, service_code, service_name,
+                                                          is_available=is_available, is_24x7=is_24x7,
+                                                          verification_status=status,
+                                                          admin_actor=admin_actor)
+                            repo.upsert_facility(hid, has_icu=has_icu,
+                                                 icu_beds_total=int(icu_total),
+                                                 icu_beds_available=int(icu_available),
+                                                 verification_status=status,
+                                                 admin_actor=admin_actor)
+                            st.success("Emergency and ICU information saved.")
+                            st.rerun()
+                        except (ValidationError, AuthorisationError) as exc:
+                            st.error(str(exc))
+
+            with tabs[2]:
+                hid = st.selectbox("Hospital for ASV stock", [""] + list(hosp_options), format_func=lambda x: hosp_options.get(x, "Select"), key="admin_asv_hospital")
+                if hid:
+                    existing = repo.list_asv_stock(hospital_id=hid)
+                    stock_options = {str(r["stock_id"]): f"#{r['stock_id']} {r['asv_type']} — {r['effective_status']}" for r in existing}
+                    stock_id_text = st.selectbox("Existing stock (optional)", [""] + list(stock_options), format_func=lambda x: stock_options.get(x, "Add new stock"))
+                    previous = repo.get_asv_stock(int(stock_id_text)) if stock_id_text else None
+                    with st.form("asv_admin_form"):
+                        asv_type = st.selectbox("ASV type", ["polyvalent", "monovalent", "unspecified"], index=["polyvalent", "monovalent", "unspecified"].index(previous["asv_type"] if previous else "polyvalent") )
+                        manufacturer = st.text_input("Manufacturer", value=previous["manufacturer"] if previous else "")
+                        batch = st.text_input("Batch number", value=previous["batch_number"] if previous else "")
+                        quantity = st.number_input("Quantity (vials)", min_value=0, value=int(previous["quantity_vials"] or 0) if previous else 0)
+                        threshold = st.number_input("Low-stock threshold", min_value=0, value=int(previous["min_threshold_vials"] or 0) if previous else 0)
+                        synthetic = st.checkbox("Synthetic / demonstration data", value=bool(previous and previous["is_synthetic"]))
+                        status = st.selectbox("Verification status", ["verified", "simulated", "unavailable", "outdated"], index=["verified", "simulated", "unavailable", "outdated"].index(previous["verification_status"] if previous else "unavailable"))
+                        if synthetic:
+                            st.warning("DEMONSTRATION DATA: synthetic ASV stock is never real stock.")
+                        save = st.form_submit_button("Save ASV stock")
+                    if save:
+                        try:
+                            fields = dict(asv_type=asv_type, manufacturer=manufacturer, batch_number=batch,
+                                          quantity_vials=int(quantity), min_threshold_vials=int(threshold),
+                                          is_synthetic=synthetic, verification_status=status)
+                            if previous:
+                                repo.update_asv_stock(int(stock_id_text), admin_actor=admin_actor, **fields)
+                            else:
+                                repo.add_asv_stock(hid, asv_type, manufacturer=manufacturer, batch_number=batch,
+                                                   quantity_vials=int(quantity), min_threshold_vials=int(threshold),
+                                                   is_synthetic=synthetic, verification_status=status,
+                                                   admin_actor=admin_actor)
+                            st.success("ASV stock record saved.")
+                            st.rerun()
+                        except (ValidationError, AuthorisationError) as exc:
+                            st.error(str(exc))
+
+            with tabs[3]:
+                hid = st.selectbox("Hospital history", [""] + list(hosp_options), format_func=lambda x: hosp_options.get(x, "All hospitals"), key="admin_history_hospital")
+                history = repo.list_update_history(hospital_id=hid or None, limit=200)
+                if history:
+                    st.dataframe(history, use_container_width=True)
+                else:
+                    st.info("No update history recorded.")
+        finally:
+            conn.close()
 
 elif page == "Review Submissions":
     st.markdown('<h3 style="font-family:Playfair Display,serif;">Review candidate submissions</h3>', unsafe_allow_html=True)
